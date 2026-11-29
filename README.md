@@ -1,17 +1,18 @@
 # huawei-gt2
 
-华为 **Watch GT 2** 的 Linux 原生 Python 客户端。手表通过 BLE GATT 使用华为私有协议
-**LPv2（Huawei Link Protocol v2）** 通信，本项目目标是完整实现该协议的传输层与业务命令，
-全部为 Python（无 Android 依赖）。
+华为 **Watch GT 2** 的 Linux 原生 Python 客户端。手表通过经典蓝牙 **RFCOMM** 使用华为私有协议
+**LPv2（Huawei Link Protocol v2）** 通信（2026-11-30 调机后确认：GT 2 走 BT_CLASSIC/RFCOMM，
+非 BLE GATT；数据链路经 SDP 服务 `82FF3820-8411-400C-B85A-55BDB32CF060`）。
+本项目目标是完整实现该协议的传输层与业务命令，全部为 Python（无 Android 依赖）。
 
-> 当前为 **第一阶段（传输与链路层 + 基础命令）**：帧编解码、TLV、BLE 传输、握手/认证、
+> 当前为 **第一阶段（传输与链路层 + 基础命令）**：帧编解码、TLV、RFCOMM 传输、握手/认证、
 > DeviceConfig 基础命令与 CLI 已完成，全部功能以离线单元测试验证。
 > **手表尚未接入真机**，所有标记 [真机验证] 的行为待实际连接后确认。
 
 ## 项目目标
 
 - Linux 上直接与 Watch GT 2 通信：读取电量 / 产品信息、同步时间、（后续）天气、运动数据等
-- 不依赖 Gadgetbridge（Android/Java），只依赖 `bleak` + `cryptography`
+- 不依赖 Gadgetbridge（Android/Java），只依赖 Python `socket(AF_BLUETOOTH)` + `cryptography`
 - 协议实现可测试：传输层抽象可替换为 Mock，握手到命令的全流程可离线回归
 
 ## 技术栈
@@ -19,7 +20,7 @@
 | 组件 | 选型 |
 | --- | --- |
 | 语言 | Python >= 3.10 |
-| BLE | [bleak](https://github.com/hbldh/bleak)（BlueZ 后端） |
+| 传输 | 经典蓝牙 RFCOMM（`socket.AF_BLUETOOTH` + `BTPROTO_RFCOMM`，经 SDP 解析 channel） |
 | 加密 | cryptography（AES-128-CBC/GCM、HMAC-SHA256） |
 | 测试 | pytest（全部离线，不触碰真实蓝牙） |
 | Lint | ruff |
@@ -35,10 +36,11 @@ python3 -m venv .venv
 .venv/bin/hwgt2 --mock battery
 .venv/bin/hwgt2 --mock time
 
-# 真实连接（待真机验证）
-.venv/bin/hwgt2 scan
-.venv/bin/hwgt2 --address 6C:B7:49:XX:XX:XX --key <32位十六进制> info
+# 真实连接（待真机验证）—— 使用经典蓝牙 RFCOMM 传输
+.venv/bin/hwgt2 --transport rfcomm --address <MAC> --key <32位十六进制> info
 ```
+
+传输层选择：`--transport rfcomm`（推荐，GT 2 实际链路）或 `--transport bleak`（BLE 对比）。
 
 `--key` 为 16 字节连接密钥：官方华为运动健康 App 由 **17 位华为账号 ID** 派生；
 Gadgetbridge 则在首次连接时随机生成并保存。该密钥必须与手表侧绑定时使用的密钥一致，
@@ -92,13 +94,14 @@ mock_device.py         MockWatch：内存模拟手表（测试与 --mock 共用�
 | frames.py | CRC16-XMODEM、非分片帧、分片帧编解码、流式重组（双向） |
 | crypto.py | 认证摘要（v1-v4）、AES-128-CBC(PKCS7) / GCM、IV 计数器、绑定密钥派生 |
 | transport.py | MockTransport 全功能；BleakTransport 代码就绪（未实测） |
+| rfcomm.py | RfcommTransport：经典蓝牙 RFCOMM（SDP 解析 channel + socket 流，未实测） |
 | client.py | 请求/响应关联、命令排队、超时、握手、加密命令收发 |
 | services/device_config.py | 1/1、1/2、1/3、1/4、1/5、1/7、1/8、1/14、1/15、1/19 |
 | cli.py | scan / info / time / battery，--mock 全流程演示 |
 
 ### 待真机验证
 
-- GATT 服务/特征 UUID 匹配与读写方式（write with/without response）
+- RFCOMM 传输层实测：SDP channel 解析、`socket(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_RFCOMM)` 连接、读/写
 - 认证摘要的消息前缀（challenge=0100 / response=0110，huawei-lpv2 两者均用 0110）
 - 1/15 绑定状态语义（status==1 视为已绑定而跳过 1/14 是否正确）
 - 1/5 时区编码（huawei-lpv2 与 Gadgetbridge 两种编码并存）
