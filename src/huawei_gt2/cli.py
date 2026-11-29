@@ -34,8 +34,8 @@ def _build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "--transport",
         choices=["bleak", "rfcomm"],
-        default="bleak",
-        help="传输层：rfcomm = 经典蓝牙 RFCOMM（GT 2 实际走的链路，必选）；bleak = BLE GATT（仅供对比）",
+        default=None,
+        help="传输层：rfcomm = 经典蓝牙 RFCOMM（GT 2 实际走的链路，推荐）；bleak = BLE GATT（对比）",
     )
 
     parser = argparse.ArgumentParser(
@@ -46,8 +46,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--debug", action="store_true", help="开启调试日志")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_scan = sub.add_parser("scan", help="扫描附近的华为手表")
+    p_scan = sub.add_parser("scan", help="扫描附近的华为手表（BLE 发现；GT 2 经典蓝牙通常不可见）")
     p_scan.add_argument("--timeout", type=float, default=5.0, help="扫描时长（秒）")
+
+    sub.add_parser("diag", help="RFCOMM 真机诊断：SDP → 连接 → 握手 → 设备信息")
 
     sub.add_parser("info", help="握手并显示产品信息 / 电量 / 服务")
 
@@ -68,13 +70,31 @@ def _parse_key(value: str | None):
         raise SystemExit(f"密钥格式错误（应为 32 位十六进制）: {value!r}") from None
 
 
-def _make_client(args: argparse.Namespace) -> tuple[Gt2Client, MockWatch | None]:
-    """按 --mock 与地址/名称参数构造 (客户端, 模拟手表)。"""
-    config = ClientConfig(
+def _client_config_from_args(args: argparse.Namespace) -> ClientConfig:
+    return ClientConfig(
         key=_parse_key(args.key),
         client_mac=args.client_mac,
         device_mac=args.device_mac,
     )
+
+
+def _make_transport(args: argparse.Namespace, prefer: str = "bleak") -> BaseTransport:
+    """由 --address/--name/--transport 构造真实传输层。
+
+    prefer：未显式指定 --transport 时的默认值（bleak 对 info/time/battery，rfcomm 对 diag）。
+    """
+    identifier = args.address or args.name
+    if not identifier:
+        raise SystemExit("真实连接需要 --address 或 --name（先运行 hwgt2 scan）")
+    mode = args.transport or prefer
+    if mode == "rfcomm":
+        return RfcommTransport(identifier)
+    return BleakTransport(identifier)
+
+
+def _make_client(args: argparse.Namespace) -> tuple[Gt2Client, MockWatch | None]:
+    """按 --mock 与地址/名称参数构造 (客户端, 模拟手表)。"""
+    config = _client_config_from_args(args)
     watch: MockWatch | None = None
     transport: BaseTransport
     if args.mock:
@@ -92,13 +112,7 @@ def _make_client(args: argparse.Namespace) -> tuple[Gt2Client, MockWatch | None]
         client_transport.pair(watch.transport)
         transport = client_transport
     else:
-        identifier = args.address or args.name
-        if not identifier:
-            raise SystemExit("真实连接需要 --address 或 --name（先运行 hwgt2 scan）")
-        if args.transport == "rfcomm":
-            transport = RfcommTransport(identifier)
-        else:
-            transport = BleakTransport(identifier)
+        transport = _make_transport(args)
     return Gt2Client(transport, config), watch
 
 
@@ -113,6 +127,40 @@ async def _cmd_scan(args: argparse.Namespace) -> int:
     for d in devices:
         rssi = f"{d.rssi:>4} dBm" if d.rssi is not None else "  --  "
         print(f"{d.address}  {rssi}  {d.name or '<未命名>'}")
+    return 0
+
+
+async def _cmd_diag(args: argparse.Namespace) -> int:
+    """RFCOMM 真机诊断：SDP channel 解析 → 连接 → 握手 → 电量，分步打印结果。"""
+    print("== 阶段 1/4：构造传输层（RFCOMM）...")
+    transport = _make_transport(args, prefer="rfcomm")
+    print("   传输层构造完成")
+    print("== 阶段 2/4：传输层 connect（SDP → RFCOMM socket）...")
+    client = Gt2Client(transport, _client_config_from_args(args))
+    try:
+        await client.connect()
+        print("   ✅ 传输层已连接")
+    except Exception as exc:  # noqa: BLE001
+        print(f"   ❌ 传输层连接失败: {type(exc).__name__}: {exc}")
+        return 1
+    print("== 阶段 3/4：握手（1/1 → 1/19 → 1/15 → 1/14）...")
+    try:
+        await client.handshake()
+        print("   ✅ 握手完成，进入 READY")
+    except Exception as exc:  # noqa: BLE001
+        print(f"   ❌ 握手失败: {type(exc).__name__}: {exc}")
+        await client.disconnect()
+        return 1
+    print("== 阶段 4/4：设备信息 / 电量 / 支持的服务...")
+    info = await client.get_product_info()
+    battery = await client.get_battery_level()
+    services = await client.get_supported_services()
+    print("== 诊断完成 ✅ ==")
+    print(f"  设备名称:   {info.device_name}")
+    print(f"  产品型号:   {info.product_model}")
+    print(f"  电量:       {battery}%")
+    print(f"  支持的服务: {[hex(s) for s in services]}")
+    await client.disconnect()
     return 0
 
 
@@ -162,6 +210,8 @@ async def _cmd_battery(args: argparse.Namespace) -> int:
 async def _run(args: argparse.Namespace) -> int:
     if args.command == "scan":
         return await _cmd_scan(args)
+    if args.command == "diag":
+        return await _cmd_diag(args)
     if args.command == "info":
         return await _cmd_info(args)
     if args.command == "time":
