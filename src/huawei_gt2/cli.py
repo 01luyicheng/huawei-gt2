@@ -15,6 +15,7 @@ import sys
 from .client import ClientConfig, Gt2Client
 from .crypto import AuthVersion
 from .mock_device import MockWatch
+from .rfcomm import RfcommTransport
 from .services.device_config import DateFormat, TimeFormat
 from .transport import BaseTransport, BleakTransport, MockTransport, scan_devices
 
@@ -30,6 +31,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     common.add_argument("--client-mac", default="AA:BB:CC:DD:EE:FF", help="本机蓝牙 MAC（协议字段用）")
     common.add_argument("--device-mac", default="00:00:00:00:00:00", help="手表 MAC（绑定密钥派生用）")
+    common.add_argument(
+        "--transport",
+        choices=["bleak", "rfcomm"],
+        default="bleak",
+        help="传输层：rfcomm = 经典蓝牙 RFCOMM（GT 2 实际走的链路，必选）；bleak = BLE GATT（仅供对比）",
+    )
 
     parser = argparse.ArgumentParser(
         prog="hwgt2",
@@ -88,7 +95,10 @@ def _make_client(args: argparse.Namespace) -> tuple[Gt2Client, MockWatch | None]
         identifier = args.address or args.name
         if not identifier:
             raise SystemExit("真实连接需要 --address 或 --name（先运行 hwgt2 scan）")
-        transport = BleakTransport(identifier)
+        if args.transport == "rfcomm":
+            transport = RfcommTransport(identifier)
+        else:
+            transport = BleakTransport(identifier)
     return Gt2Client(transport, config), watch
 
 
