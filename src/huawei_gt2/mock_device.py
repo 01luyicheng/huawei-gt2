@@ -102,6 +102,14 @@ class MockWatch:
             (1, 5): self._handle_set_time,
             (1, 7): self._handle_product_info,
             (1, 8): self._handle_battery,
+            (15, 9): self._handle_weather_start,
+            (15, 5): self._handle_weather_unit,
+            (15, 2): self._handle_weather_support,
+            (15, 6): self._handle_weather_extended,
+            (15, 10): self._handle_weather_sunmoon,
+            (15, 1): self._handle_weather_current,
+            (15, 8): self._handle_weather_forecast,
+            (15, 4): self._handle_weather_device,
         }.get((packet.service_id, packet.command_id))
         if handler is None:
             logger.warning("MockWatch 未实现命令 %d/%d", packet.service_id, packet.command_id)
@@ -258,3 +266,35 @@ class MockWatch:
             Command([TLV(1, bytes([self.battery_level])), self._result_tlv()]),
         )
         self._send(resp, encrypted=True)
+
+    # ------------------------------------------------------------------
+    # Weather 服务（service 15）行为：能力协商 + 推送命令（离线）
+    # ------------------------------------------------------------------
+    def _handle_weather_start(self, packet: Packet) -> None:
+        # 成功码 0x000186A0 = 100000
+        self._send(Packet(15, 9, Command([TLV(0x7F, encode_int(100000, 4))])), encrypted=True)
+
+    def _handle_weather_unit(self, packet: Packet) -> None:
+        self._send(Packet(15, 5, Command([self._result_tlv()])), encrypted=True)
+
+    def _handle_weather_support(self, packet: Packet) -> None:
+        # 全支持位图（bit0..7）
+        bitmap = 0xFF
+        self._send(Packet(15, 2, Command([TLV(1, bytes([bitmap])), self._result_tlv()])), encrypted=True)
+
+    def _handle_weather_extended(self, packet: Packet) -> None:
+        # bit0 时间 / bit1 数据源 / bit2 天气图标
+        self._send(Packet(15, 6, Command([TLV(1, encode_int(0x07, 2)), self._result_tlv()])), encrypted=True)
+
+    def _handle_weather_sunmoon(self, packet: Packet) -> None:
+        # bit0 日出日落 / bit1 月相
+        self._send(Packet(15, 10, Command([TLV(1, encode_int(0x03, 4)), self._result_tlv()])), encrypted=True)
+
+    def _handle_weather_current(self, packet: Packet) -> None:
+        self._send(Packet(15, 1, Command([self._result_tlv()])), encrypted=True)
+
+    def _handle_weather_forecast(self, packet: Packet) -> None:
+        self._send(Packet(15, 8, Command([self._result_tlv()])), encrypted=True)
+
+    def _handle_weather_device(self, packet: Packet) -> None:
+        self._send(Packet(15, 4, Command([self._result_tlv()])), encrypted=False)

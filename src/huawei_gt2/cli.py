@@ -58,6 +58,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_time.add_argument("--time-format", type=int, choices=[1, 2], default=2, help="时间制式（默认 2=24 小时）")
 
     sub.add_parser("battery", help="查询电量")
+
+    p_weather = sub.add_parser("weather", help="拉取天气并推送到手表（--mock 离线演示）")
+    p_weather.add_argument("--lat", type=float, required=True, help="纬度（-90..90）")
+    p_weather.add_argument("--lon", type=float, required=True, help="经度（-180..180）")
+    p_weather.add_argument(
+        "--provider",
+        choices=["open-meteo", "qweather"],
+        default="open-meteo",
+        help="天气数据源（默认 open-meteo，免费无需 key）",
+    )
+    p_weather.add_argument("--qweather-key", default=None, help="和风天气 API Key（provider=qweather 时）")
+
+    p_fit = sub.add_parser("fitness", help="同步健康数据并写入 SQLite（--mock 离线演示）")
+    p_fit.add_argument("--db", default=None, help="SQLite 数据库路径（缺省不落盘，仅打印）")
     return parser
 
 
@@ -216,6 +230,92 @@ async def _cmd_battery(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _cmd_weather(args: argparse.Namespace) -> int:
+    from .weather import get_provider  # noqa: PLC0415
+
+    # 拉取天气（真实 HTTP；--mock 时用假数据）
+    if args.mock:
+        from .services.weather import WeatherSpec  # noqa: PLC0415
+
+        spec = WeatherSpec(
+            timestamp=1700000000,
+            location="Mock City",
+            current_temperature=22.5,
+            feels_like=21.0,
+            humidity=60,
+            today_high=25.0,
+            today_low=15.0,
+            wind_speed=12.0,
+            wind_direction=180,
+            source="mock",
+        )
+    else:
+        cfg = {"key": args.qweather_key} if args.provider == "qweather" else {}
+        provider = get_provider(args.provider, **cfg)
+        spec = provider.get_weather(args.lat, args.lon)
+
+    client, _watch = _make_client(args)
+    await client.connect()
+    await client.handshake()
+    result = await client.push_weather(spec)
+    print("== 天气已推送 ==")
+    print(f"  数据源:     {spec.source or args.provider}")
+    print(f"  地点:       {spec.location}")
+    print(f"  当前温度:   {spec.current_temperature}°C  体感: {spec.feels_like}°C")
+    print(f"  今日:       {spec.today_low}~{spec.today_high}°C  湿度: {spec.humidity}%")
+    print(f"  逐小时:     {len(result.get('forecast', {}).get('hourly', []))} 条")
+    print(f"  每日:       {len(result.get('forecast', {}).get('daily', []))} 条")
+    await client.disconnect()
+    return 0
+
+
+async def _cmd_fitness(args: argparse.Namespace) -> int:
+    client, _watch = _make_client(args)
+    await client.connect()
+    await client.handshake()
+    data = await client.sync_fitness()
+    today = data["today"]
+    user = data["user"]
+    hr = today.heart_rate.rate if today.heart_rate else None
+    print("== 健康数据 ==")
+    if user is not None:
+        print(
+            f"  用户:       身高={getattr(user, 'height', '-')} "
+            f"体重={getattr(user, 'weight', '-')} 年龄={getattr(user, 'age', '-')}"
+        )
+    else:
+        print("  用户:       （权限受限，未获取）")
+    print(f"  今日步数:   {today.total_steps}")
+    print(f"  今日卡路里: {today.total_calories} kcal")
+    print(f"  今日距离:   {today.total_distance}")
+    print(f"  最近心率:   {hr if hr is not None else '-'} bpm")
+    print(f"  TruSleep:   {data['tru_sleep']}")
+    print(f"  心率监测:   {data['hr_monitor']}")
+    if args.db:
+        from datetime import date
+
+        from .storage import HealthStore  # noqa: PLC0415
+
+        store = HealthStore(args.db)
+        store.upsert_daily_totals(
+            date=str(date.today()),
+            total_steps=today.total_steps,
+            total_calories=today.total_calories,
+            total_distance=today.total_distance,
+            heart_rate=today.heart_rate.rate if today.heart_rate else None,
+        )
+        if today.heart_rate and today.heart_rate.time is not None:
+            store.upsert_heart_rate(
+                ts=int(today.heart_rate.time.timestamp()),
+                rate=today.heart_rate.rate,
+                source="fitness",
+            )
+        store.close()
+        print(f"  已写入数据库: {args.db}")
+    await client.disconnect()
+    return 0
+
+
 async def _run(args: argparse.Namespace) -> int:
     if args.command == "scan":
         return await _cmd_scan(args)
@@ -227,6 +327,10 @@ async def _run(args: argparse.Namespace) -> int:
         return await _cmd_time(args)
     if args.command == "battery":
         return await _cmd_battery(args)
+    if args.command == "weather":
+        return await _cmd_weather(args)
+    if args.command == "fitness":
+        return await _cmd_fitness(args)
     raise AssertionError(f"未知子命令: {args.command}")
 
 

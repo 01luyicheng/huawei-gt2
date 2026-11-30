@@ -380,3 +380,135 @@ class Gt2Client:
         candidates = commands_per_service or {1: [4, 7, 8]}
         resp = await self.request(dc.SupportedCommandsCmd.build_request(candidates), encrypted=True)
         return dc.SupportedCommandsCmd.parse_response(resp, candidates)
+
+    # ------------------------------------------------------------------
+    # 天气推送（service 15）
+    # ------------------------------------------------------------------
+    async def push_weather(self, spec, settings=None) -> dict:  # noqa: ANN001 — WeatherSpec
+        """向手表推送天气：能力协商 → 启动 → 单位 → 当前天气 → 预报。
+
+        流程对齐 Gadgetbridge HuaweiWeatherManager.sendWeather：
+        15/9 启动 → 15/5 单位 → 15/2 基础能力 → 15/6 扩展能力 → 15/10 日月能力
+        → 15/1 当前天气 → 15/8 预报（失败不阻断，当前天气已推送）。
+
+        BR/EDR 模式下 client 会自动强制明文（skip_encryption），天气命令的 encrypted 标志被忽略。
+        返回各步骤结果 dict（settings / start_code / current / forecast）。
+        """
+        from .services import weather as w  # noqa: PLC0415
+
+        if settings is None:
+            settings = w.WeatherSettings()
+        result: dict = {"settings": settings}
+
+        # 15/9 启动天气链
+        start = await self.request(w.WeatherStartCmd.build_request())
+        result["start_code"] = w.WeatherStartCmd.parse_response(start)
+        if not w.WeatherStartCmd.is_success(result["start_code"]):
+            logger.warning("WeatherStart 返回非成功码: %s", result["start_code"])
+
+        # 15/5 温度单位（摄氏）
+        await self.request(w.WeatherUnitCmd.build_request(w.TemperatureFormat.CELSIUS))
+
+        # 15/2 基础能力 → 用设备回复覆盖 settings
+        try:
+            support = await self.request(w.WeatherSupportCmd.build_request())
+            base = w.WeatherSupportCmd.parse_response(support)
+            for field in (
+                "weather_supported", "wind_supported", "pm25_supported", "temperature_supported",
+                "location_name_supported", "current_temperature_supported", "unit_supported",
+                "air_quality_index_supported",
+            ):
+                setattr(settings, field, getattr(base, field))
+            result["support"] = base
+        except CommandError as exc:
+            logger.warning("15/2 能力查询失败（忽略）: %s", exc)
+
+        # 15/6 扩展能力
+        try:
+            ext = await self.request(w.WeatherExtendedSupportCmd.build_request())
+            ext_set = w.WeatherExtendedSupportCmd.parse_response(ext)
+            settings.time_supported = ext_set.time_supported
+            settings.source_supported = ext_set.source_supported
+            settings.weather_icon_supported = ext_set.weather_icon_supported
+            result["extended_support"] = ext_set
+        except CommandError as exc:
+            logger.warning("15/6 扩展能力查询失败（忽略）: %s", exc)
+
+        # 15/10 日月能力
+        try:
+            sun = await self.request(w.WeatherSunMoonSupportCmd.build_request())
+            sun_set = w.WeatherSunMoonSupportCmd.parse_response(sun)
+            settings.sun_rise_set_supported = sun_set.sun_rise_set_supported
+            settings.moon_phase_supported = sun_set.moon_phase_supported
+            result["sun_moon_support"] = sun_set
+        except CommandError as exc:
+            logger.warning("15/10 日月能力查询失败（忽略）: %s", exc)
+
+        # 15/1 当前天气
+        current = await self.request(w.CurrentWeatherCmd.build_request(spec, settings))
+        result["current"] = w.CurrentWeatherCmd.parse_response(current)
+
+        # 15/8 逐小时 + 每日预报（失败不阻断：当前天气已推送）
+        try:
+            forecast = await self.request(w.WeatherForecastCmd.build_request(spec.hourly, spec.daily, settings))
+            hourly, daily = w.WeatherForecastCmd.parse_response(forecast)
+            result["forecast"] = {"hourly": hourly, "daily": daily}
+            logger.info(
+                "天气已推送：%s，逐小时 %d 条，每日 %d 条",
+                spec.location or spec.source,
+                len(hourly),
+                len(daily),
+            )
+        except CommandError as exc:
+            result["forecast_error"] = str(exc)
+            logger.warning("15/8 预报推送失败（当前天气已推送）: %s", exc)
+        return result
+
+    # ------------------------------------------------------------------
+    # 健康数据同步（service 7 / 23）
+    # ------------------------------------------------------------------
+    async def sync_fitness(self) -> dict:
+        """拉取今日汇总 + 用户信息 + 健康开关，返回结构化 dict（不落库，由调用方处理）。
+
+        各命令独立容错：7/21 GetUserInfo 在 GT 2 上返回 100003（权限拒绝），
+        失败不阻断其余命令。
+        """
+        from .services import fitness as fit  # noqa: PLC0415
+
+        user = None
+        try:
+            user = fit.GetUserInfoCmd.parse_response(await self.request(fit.GetUserInfoCmd.build_request()))
+        except CommandError as exc:
+            logger.warning("7/21 用户信息读取失败（权限受限，忽略）: %s", exc)
+
+        totals = fit.GetTodayTotalsCmd.parse_response(
+            await self.request(fit.GetTodayTotalsCmd.build_request(), encrypted=fit.GetTodayTotalsCmd.encrypted)
+        )
+        tru_sleep = fit.TruSleepCmd.parse_response(
+            await self.request(fit.TruSleepCmd.build_request(True), encrypted=True)
+        )
+        hr_monitor = fit.HeartRateMonitorCmd.parse_response(
+            await self.request(fit.HeartRateMonitorCmd.build_request(True), encrypted=True)
+        )
+        logger.info(
+            "健康数据已拉取：步数=%s 卡路里=%s 距离=%s",
+            totals.total_steps,
+            totals.total_calories,
+            totals.total_distance,
+        )
+        return {"user": user, "today": totals, "tru_sleep": tru_sleep, "hr_monitor": hr_monitor}
+
+    async def sync_workouts(self) -> dict:
+        """运动记录框架：23/7 计数 + 23/8 汇总（明细 23/10 与文件传输待实现）。"""
+        from .services import workout as wo  # noqa: PLC0415
+
+        count = wo.WorkoutCountCmd.parse_response(
+            await self.request(wo.WorkoutCountCmd.build_request(), encrypted=True)
+        )
+        totals = [
+            wo.WorkoutTotalsCmd.parse_response(
+                await self.request(wo.WorkoutTotalsCmd.build_request(item.number), encrypted=True)
+            )
+            for item in count.items
+        ]
+        return {"count": count, "totals": totals}

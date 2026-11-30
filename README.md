@@ -63,9 +63,17 @@ crypto.py              认证摘要（双重 HMAC-SHA256）、AES-CBC(PKCS7)/GCM
   │                    IV 计数器、绑定密钥的 MAC 派生密钥
 transport.py           BaseTransport 抽象 + BleakTransport（真实 BLE）+ MockTransport
 services/              服务层命令定义
-  ├─ base.py           CommandSpec 可扩展基类（后续 weather/fitness 直接子类化）
-  └─ device_config.py  DeviceConfig(service 1)：1/1、1/2、1/3、1/4、1/5、1/7、1/8
-                       与握手用 1/14、1/15、1/19
+  ├─ base.py           CommandSpec 可扩展基类（weather/fitness/workout 直接子类化）
+  ├─ device_config.py  DeviceConfig(service 1)：1/1、1/2、1/3、1/4、1/5、1/7、1/8
+  │                       与握手用 1/14、1/15、1/19
+  ├─ fitness.py        Fitness(service 7)：7/2 用户信息、7/3 今日汇总、7/21-7/23 状态
+  │                       与 7/10-7/13 分块数据（TLV build/parse）
+  ├─ weather.py        Weather(service 0x0F=15)：15/1-15/10 能力协商 / 当前天气 / 预报 / 状态
+  └─ workout.py        Workout(service 23)：23/7 计数、23/8 汇总、23/10 分块数据（基础
+                        位图解析，原始文件明细 TODO）
+weather/               天气数据源抽象：base（WeatherProvider）+ open_meteo + qweather +
+                        push（能力协商→当前天气→预报编排）；工厂 get_provider(name, **cfg)
+storage.py             SQLite 落库：daily_totals / heart_rate / sleep / workouts，upsert 幂等
 mock_device.py         MockWatch：内存模拟手表（测试与 --mock 共用）
 ```
 
@@ -75,14 +83,14 @@ mock_device.py         MockWatch：内存模拟手表（测试与 --mock 共用�
 ## 测试
 
 ```bash
-.venv/bin/pytest          # 100 个用例，全部离线
+.venv/bin/pytest          # 159 个用例，全部离线（不触碰真实蓝牙）
 .venv/bin/ruff check .
 ```
 
 覆盖：CRC/TLV/帧黄金向量（含 huawei-lpv2 MIT 测试向量）、分片重组（含粘包、
 半包、错误分支）、握手全流程（含绑定/不绑定两种）、时间同步往返、
 加密（CBC/GCM、密钥错误分支）、响应分片重组、请求分片、超时、命令排队、
-异步通知、CLI --mock 冒烟。
+异步通知、健康数据同步（MockTransport 离线流程 + SQLite 落库）、CLI --mock 冒烟。
 
 ## 状态矩阵
 
@@ -97,7 +105,13 @@ mock_device.py         MockWatch：内存模拟手表（测试与 --mock 共用�
 | rfcomm.py | RfcommTransport：经典蓝牙 RFCOMM（SDP 解析 channel + socket 流，未实测） |
 | client.py | 请求/响应关联、命令排队、超时、握手、加密命令收发 |
 | services/device_config.py | 1/1、1/2、1/3、1/4、1/5、1/7、1/8、1/14、1/15、1/19 |
-| cli.py | scan / info / time / battery，--mock 全流程演示 |
+| services/fitness.py | Fitness(service 7)：7/2 用户信息、7/3 今日汇总、7/21/7/22/7/23 状态、7/10-7/13 分块数据 |
+| services/workout.py | Workout(service 23)：23/7 计数、23/8 汇总、23/10 分块数据（原始文件明细 TODO） |
+| services/weather.py | 天气(service 0x0F=15)：15/9 启动、15/5 温度单位、15/2 能力协商、15/6 扩展能力、15/10 日出/月相、15/1 当前天气、15/8 预报、15/4 状态确认 |
+| services/weather.py | Weather(service 0x0F=15)：15/9 启动、15/5 温度单位、15/2 能力协商、15/6 扩展能力、15/10 日出/月相、15/1 当前天气、15/8 预报、15/4 状态确认 |
+| weather/ | 数据源抽象 + open-meteo / qweather 提供商 + `push_weather` 编排（离线 mock 测试） |
+| storage.py | SQLite 落库：daily_totals / heart_rate / sleep / workouts，upsert 幂等 |
+| cli.py | scan / info / time / battery，--mock 全流程演示（hwgt2 fitness/weather 命令及 client.push_weather 待协同注册） |
 
 ### 待真机验证
 
@@ -109,13 +123,14 @@ mock_device.py         MockWatch：内存模拟手表（测试与 --mock 共用�
 - 1/7 请求 tag 集合与响应 tag 解析范围
 - 命令加密算法选择（默认 CBC；GCM 依设备）
 - 连接密钥的来源（华为账号 ID 派生流程未实现，目前由用户提供）
+- TruSleep 分期语义与血氧/压力明细：结构未在公开资料中固定（待真机/进一步逆向）
+- Workout 分块明细：仅实现基础位图解析，原始文件重组（服务 0x0A / 0x2C）标注 TODO
 
 ## 下一步
 
 1. **真机接入**：`hwgt2 scan` → 连接 → 记录 `--debug` 日志，逐项确认上表 [真机验证] 行为
 2. 17 位华为账号 ID → 密钥的派生流程（参考官方 App 行为/社区笔记，待调研）
 3. `services/notification.py`（1/2 通知服务，推送消息到手表）
-4. `services/weather.py` / `services/fitness.py`（7/2 用户信息、7/3 今日活动等）
 5. Watch GT 2 特有模式：若 1/1 响应指示非 normal mode，需补充握手分支
 6. 断线重连的会话状态恢复（重新握手）与通知订阅持久化
 

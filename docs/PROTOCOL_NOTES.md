@@ -149,7 +149,62 @@
   但分钟为带符号字节（-5:30 → 133, 0xE2）
 - 本项目采用 huawei-lpv2 编码（向下取整 + 非负分钟），两种编码在整点时区一致
 
-## 8. 已知未解决/存疑清单
+## 9. 健康数据同步服务（service 7：FitnessData）
+
+本节记录已实现的健康数据命令（详见 `src/huawei_gt2/services/fitness.py`）。
+
+出处：
+- huawei-lpv2 wiki：https://github.com/zyv/huawei-lpv2/wiki/Service:-Fitness
+- huawei-lpv2 huawei/services/fitness.py（MIT）：https://github.com/zyv/huawei-lpv2/blob/master/huawei/services/fitness.py
+- Gadgetbridge devices/huawei/packets/FitnessData.java（AGPL-3.0，仅阅读理解协议事实）：
+  https://codeberg.org/Freeyourgadget/Gadgetbridge/src/branch/master/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/huawei/packets/FitnessData.java
+
+服务 ID：7（十进制）。BR/EDR 模式下（GT 2 实际链路）命令以明文发送（链路层由蓝牙配对加密）；BLE 路径上按 CommandSpec.encrypted 标记加密，由客户端按需处理。
+
+### 9.1 7/2 SetUserInfo（用户健康信息）
+
+请求 TLV：
+- tag1 身高(cm, 1B)、tag2 体重(kg, 1B)、tag3 年龄(1B)、tag4 生日（year 2B + month 1B + day 1B）、tag5 性别（1 男 / 2 女 / 3 未知）、tag6 腰围中值(cm)、tag7 腰围最大值(cm)、tag8 VO2 max、tag9 VO2 校准时间、tag11 精度体重(kg*100)
+
+### 9.2 7/3 GetTodayTotals（今日活动汇总）
+
+请求：tag1 空值。响应嵌套 tag 0x81（129）：
+- tag2 总卡路里（GB 注释：实际单位为千卡）、tag5 步数、tag7 距离（单位待确认）、
+- tag9 最近心率（4B 时间戳秒级 + 1B bpm）、tag10 身高、
+- tag 0x83（131）起为各运动类型分块：tag4 运动类型（1 行走/2 跑步/3 攀爬/4 骑行/6 浅睡/7 深睡）、tag5 步数、tag6 卡路里、tag7 距离、tag8 时长(分钟)、tag10 身高
+
+### 9.3 7/21 GetUserInfo（用户信息查询）
+
+wiki 标注 GetUserInfo⁺（权限受限），响应结构未固定。本项目按 7/2 相同 tag 语义做宽松解析，未识别 tag 原样保留。[待验证]
+
+### 9.4 7/22 TruSleepState、7/23 HRMonitorState
+
+tag1：0 关闭 / 1 开启；响应可能回显 tag1。TruSleep 分期的睡眠阶段类型取值未在公开资料中固定。[待验证]
+
+### 9.5 7/10 步数计数、7/11 步数数据；7/12 睡眠计数、7/13 睡眠数据
+
+- 7/10/7/12 请求：嵌套 tag0x81 → tag3=start / tag4=end（4B 秒级）；响应：嵌套 tag0x81 → tag2=count。
+- 7/11 步数数据响应：嵌套 tag0x81 → tag2=number、tag3=基准时间戳(4B)、tag0x84 分块列表；每块 tag5=时间偏移(分钟)、tag6=位图数据。位图解析：首字节 bitmap1（最高位置位则再读 1 字节 bitmap2），位值即 tag：bitmap1 0x02=步数、0x04=卡路里、0x08=距离、0x40=心率(单字节)；bitmap2 0x01=血氧、0x02=静息心率。未识别位原样保留。
+- 7/13 睡眠数据响应：嵌套 tag0x81 → tag2=number、tag0x83 分段列表；每段 tag4=阶段类型、tag5=时间信息（4B 起始时间戳 + 2B 持续分钟，单位分钟 → 乘 60 得秒）。
+
+## 10. 运动记录服务（service 0x17=23：Workout）
+
+出处：Gadgetbridge devices/huawei/packets/Workout.java（AGPL-3.0，仅阅读理解协议事实）。
+
+- 23/7 WorkoutCount：请求嵌套 tag0x81 → tag3/4(start/end)；响应 tag2=count、tag0x85 条目（tag6=number、tag7=dataCount、tag8=paceCount、tag9=segmentsCount、tag0x0c=spO2Count、tag0x0d=sectionsCount、tag0x0e=trajectoriesData、tag0x0f=divingData）。
+- 23/8 WorkoutTotals：请求 tag0x81 → tag2=number；响应 tag0x81（tag4 startTime、tag5 endTime、tag6 calories、tag7 distance、tag8 stepCount、tag9 totalTime、tag0x0c 2B min/max 心率峰值、tag0x14 type 等；错误时 tag0x7f）。
+- 23/10 WorkoutData：请求 tag0x81 → tag2=number、tag3=dataNumber；响应 tag0x81 → tag4=rawHeader(14B) + tag5=rawData。头部：workoutNumber(2) + dataNumber(2) + timestamp(4) + interval(1) + dataCount(2) + dataLength(1) + bitmap(2)。位图 bit0..9：心率(1B)、速度(2B)、步频(1B)、swolf(2B)、每步频率(2B)、海拔(4B)、内部数据、卡路里(2B)、频率(2B)、功率(2B)。内部数据（bit6）细字段未解析（详见 Workout.java innerBitmapLengths）。
+
+### 文件传输服务 0x0A / 0x2C
+
+Gadgetbridge 包含 FileDownloadService0A（service id 0x0A，命令 0x01..0x07：调试文件/睡眠文件/GPS 文件/RRI 文件下载等）与 FileDownloadService2C（service id 0x2C，命令 0x01..0x07：配置/数据/分块请求等）。体积大且需分块重组，本项目不实现，仅文档化为已知限制。
+
+## 11. 已知未解决/存疑清单（补充）
+
+10. TruSleep 分期：睡眠阶段类型（tag4）的枚举语义未在公开资料中固定，本项目原样保留整数。
+11. Workout 分块明细：原始运动文件（GPS/心率/RRI 等）通过文件传输服务 0x0A / 0x2C 分块下发，本项目不实现重组；23/10 仅解析基础位图字段。
+12. 7/3 今日汇总：总步数在部分实现中通过 0x83 分块求和，顶层 tag 语义（tag5/7）与 huawei-lpv2/Gadgetbridge 不一致，以 0x83 分块求和为准，并保留顶层 tag2（总卡路里）。
+13. 设备/固件差异：tag 方向、加密开关、结果码语义均需真机逐条确认。
 
 1. challenge/response 的 message 前缀（0100 vs 0110，见 §5）
 2. 1/15 绑定状态语义与 1/14 是否可跳过（见 §5）
@@ -160,3 +215,50 @@
 7. 帧错误后的重同步策略（当前实现：丢弃缓冲区重建解析器）
 8. 连接密钥与华为账号 ID 的派生关系（本阶段由 `--key` 用户提供）
 9. GT 2 固件对 1/1 响应中 non-normal-mode 指示的处理（wiki 提到存在其他握手模式，未文档化）
+
+## 12. 天气推送服务（service 0x0F=15）
+
+实现：`src/huawei_gt2/services/weather.py`（命令与 TLV 结构）、`src/huawei_gt2/weather/`（数据源抽象与推送编排）。
+
+协议事实来源（Gadgetbridge，AGPL-3.0，仅阅读理解协议事实，未逐行翻译；文件路径基于 codeberg.org 主分支）：
+
+- Weather.java：https://codeberg.org/Freeyourgadget/Gadgetbridge/raw/branch/master/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/devices/huawei/packets/Weather.java
+- SendWeather*.java：https://codeberg.org/Freeyourgadget/Gadgetbridge/raw/branch/master/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/huawei/requests/
+- HuaweiWeatherManager.java：https://codeberg.org/Freeyourgadget/Gadgetbridge/raw/branch/master/app/src/main/java/nodomain/freeyourgadget/gadgetbridge/service/devices/huawei/HuaweiWeatherManager.java
+
+服务 ID：15（0x0F）。命令表（十六进制 / 十进制）：
+
+| Cmd | 名称 | 加密 | 说明 |
+| --- | --- | --- | --- |
+| 0x09 / 9 | WeatherStart | 是 | 启动天气推送链，请求 tag1=0x03，响应 tag 0x7F 为成功码（0x000186A0=100000 / 0x000186A3 视为成功） |
+| 0x05 / 5 | WeatherUnit | 是 | 设置温度单位，tag1=0(摄氏)/1(华氏) |
+| 0x02 / 2 | WeatherSupport | 是 | 基础能力位，请求 tag1 空值，响应 tag1 位图（bit0 天气/1 风/2 PM2.5/3 温度/4 地点名/5 当前温度/6 单位/7 AQI） |
+| 0x06 / 6 | WeatherExtendedSupport | 是 | 扩展能力位，请求 tag1 空值，响应 tag1 位图（bit0 时间/1 数据源/2 天气图标） |
+| 0x0A / 10 | WeatherSunMoonSupport | 是 | 日出/月相能力位，请求 tag1 空值，响应 tag1 位图（bit0 日出日落/1 月相） |
+| 0x01 / 1 | CurrentWeather | 是 | 当前天气；嵌套 0x81（0x02 图标/0x03 风向+蒲福风级）、0x85（0x06 低温/0x07 高温），顶层 0x04 PM2.5/0x08 地点名/0x09 当前温度/0x0A 单位/0x0B AQI/0x0C 观测时间/0x0E 数据源/0x0F UV/0x10 湿度/0x11 风速/0x12 体感 |
+| 0x08 / 8 | WeatherForecastData | 是 | 逐小时/每日预报；顶层 0x81（逐小时，条目 0x82：0x03 时间/0x04 图标/0x05 温度/0x06 降水概率/0x07 UV）和 0x90（每日，条目 0x91：0x12 时间/0x13 图标/0x14 高温/0x15 低温/0x16 日出/0x17 日落/0x1A 月升/0x1B 月落/0x1E 月相），报文较大时自动分片 |
+| 0x04 / 4 | WeatherDevice | 否 | 设备状态确认，tag1=状态值（Gadgetbridge RESULT_SUCCESS_INT=100000） |
+| 0x07 / 7 | WeatherErrorSimple | 是 | 简单错误上报，tag1=错误码 |
+| 0x0C / 12 | WeatherErrorExtended | 是 | 扩展错误上报，嵌套 0x81（0x02 错误码，0x03 服务端错误标志） |
+
+推送顺序（对齐 HuaweiWeatherManager.sendWeather）：
+`WeatherStart → WeatherUnit → WeatherSupport → WeatherExtendedSupport → WeatherSunMoonSupport → CurrentWeather → WeatherForecast → WeatherDevice`。
+BR/EDR 模式（GT 2 实际链路）下命令明文发送（链路层由蓝牙配对加密）；`skip_encryption` 会覆盖加密标志。
+
+### 天气数据源（`src/huawei_gt2/weather/`）
+
+- `base.py`：`WeatherProvider` 抽象，`get_weather(lat, lon) -> WeatherSpec`。
+- `open_meteo.py`：Open-Meteo（免费、无 Key），https://open-meteo.com/，当前 + 逐小时 + 7 天，WMO 代码映射为 WeatherIcon。
+- `qweather.py`：和风天气（需 API Key，参数 `key` 或环境变量 `QWEATHER_KEY`），now / 24h / 7d / air，QWeather 图标代码映射。
+- `__init__.py`：工厂 `get_provider(name, **cfg)`，支持 `"open-meteo"` / `"qweather"` 切换。
+- `_http.py`：标准库 `urllib` HTTP JSON 客户端，测试通过 monkeypatch 模拟，不触碰网络。
+
+天气推送编排：`weather/push.py` 提供 `push_weather(client, spec)`，依赖 `client.request(packet, encrypted)`（Packet → Packet），供后续注入 `client.push_weather(weather_spec)`；推荐签名：
+
+```python
+async def push_weather(self, weather_spec: WeatherSpec) -> None:
+```
+
+CLI 子命令建议（待与 cli.py 协同注册）：`hwgt2 weather --lat ... --lon ... --provider open-meteo|qweather [--qweather-key ...] [--mock]`。
+
+[真机验证]：天气命令的响应 tag 方向、成功码语义（0x000186A3 是否应被 client 层视为 OK）、1/1 后非 normal 模式分支、各固件对 15/* 命令的支持情况，均需真机确认。

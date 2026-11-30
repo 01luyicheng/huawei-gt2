@@ -23,6 +23,7 @@ dev = [
 
 [project.scripts]
 hwgt2 = "huawei_gt2.cli:main"
+hwgt2-daemon = "huawei_gt2.daemon:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
