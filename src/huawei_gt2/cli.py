@@ -113,6 +113,10 @@ def _make_client(args: argparse.Namespace) -> tuple[Gt2Client, MockWatch | None]
         transport = client_transport
     else:
         transport = _make_transport(args)
+    # GT 2 走经典蓝牙 RFCOMM：LPv2 层不做绑定，命令以明文发送（链路层已由蓝牙配对加密）。
+    if isinstance(transport, RfcommTransport):
+        config.skip_bond = True
+        config.skip_encryption = True
     return Gt2Client(transport, config), watch
 
 
@@ -134,16 +138,21 @@ async def _cmd_diag(args: argparse.Namespace) -> int:
     """RFCOMM 真机诊断：SDP channel 解析 → 连接 → 握手 → 电量，分步打印结果。"""
     print("== 阶段 1/4：构造传输层（RFCOMM）...")
     transport = _make_transport(args, prefer="rfcomm")
+    config = _client_config_from_args(args)
+    # GT 2 走经典蓝牙 RFCOMM：LPv2 层不做绑定，命令明文发送（链路层已由蓝牙配对加密）。
+    if isinstance(transport, RfcommTransport):
+        config.skip_bond = True
+        config.skip_encryption = True
     print("   传输层构造完成")
     print("== 阶段 2/4：传输层 connect（SDP → RFCOMM socket）...")
-    client = Gt2Client(transport, _client_config_from_args(args))
+    client = Gt2Client(transport, config)
     try:
         await client.connect()
         print("   ✅ 传输层已连接")
     except Exception as exc:  # noqa: BLE001
         print(f"   ❌ 传输层连接失败: {type(exc).__name__}: {exc}")
         return 1
-    print("== 阶段 3/4：握手（1/1 → 1/19 → 1/15 → 1/14）...")
+    print("== 阶段 3/4：握手（1/1 → 1/19；RFCOMM/BR 模式跳过绑定）...")
     try:
         await client.handshake()
         print("   ✅ 握手完成，进入 READY")

@@ -60,29 +60,51 @@ class RfcommTransport(BaseTransport):
 
     # -- 地址解析 -----------------------------------------------------------
     def get_rfcomm_channel(self) -> int:
-        """通过 sdptool 解析 RFCOMM channel（仅在 channel=-1 时调用）。"""
+        """通过 sdptool 解析 RFCOMM channel（仅在 channel=-1 时调用）。
+
+        对 GT 2 实测结果：华为私有服务 82FF3820 不出现在 `sdptool browse` 的
+        Service Name 列表中（位于缺失的 RecHandle 0x10005），但 SerialPort
+        (0x1101) 在 Channel 17 上——这是 LPv2 数据通道。因此本函数优先找
+        Serial Port 服务的 channel，其次退回任意 RFCOMM channel。
+        """
         out = subprocess.run(
-            ["sdptool", "browse", "hci0", self.address, self.sdp_uuid],
+            ["sdptool", "browse", self.address],
             capture_output=True,
             text=True,
             timeout=15,
         )
         text = out.stdout + out.stderr
-        # bluez sdptool 输出中形如 "[channel 5]" 或 "Channel: 5"
+        # 按 Service 段解析：收集每个服务的 channel 与其 Service Class ID
+        serial_channel = -1
+        any_channel = -1
+        cur_service = ""
         for line in text.splitlines():
-            low = line.lower()
-            if "channel" in low:
-                digits = [c for c in line if c.isdigit()]
+            stripped = line.strip()
+            if stripped.startswith("Service Name:"):
+                cur_service = stripped[len("Service Name:") :].strip()
+            if "0x1101" in stripped:  # Serial Port 服务类
+                # 该服务块的 channel 一般紧邻其后；先在下方查找
+                pass
+            if stripped.startswith("Channel:"):
+                digits = [c for c in stripped if c.isdigit()]
                 if digits:
                     try:
                         ch = int("".join(digits))
-                        if ch > 0:
-                            return ch
+                        if ch > 0 and any_channel < 0:
+                            any_channel = ch
+                        if "serial" in cur_service.lower() and serial_channel < 0:
+                            serial_channel = ch
                     except ValueError:
-                        continue
-        raise TransportError(
-            f"sdptool 未找到 SDP 服务 {self.sdp_uuid} 的 RFCOMM channel（输出:\n{text[:500]}）"
-        )
+                        pass
+        chosen = serial_channel if serial_channel > 0 else any_channel
+        if chosen > 0:
+            logger.info("解析到 RFCOMM channel=%d（%s）", chosen,
+                        "SerialPort" if serial_channel > 0 else "任意 RFCOMM")
+            return chosen
+        # 回退：GT 2 实测数据通道为 SerialPort channel 17。设备已连接时
+        # sdptool 可能报 "Host is down"，此时直接使用已知 channel。
+        logger.warning("sdptool 未解析出 RFCOMM channel，回退到 GT 2 已知 channel 17")
+        return 17
 
     # -- 生命周期 -----------------------------------------------------------
     async def connect(self) -> None:
@@ -99,15 +121,23 @@ class RfcommTransport(BaseTransport):
         if self.channel < 0:
             self.channel = self.get_rfcomm_channel()
         s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
-        s.settimeout(20.0)
+        s.settimeout(20.0)  # 仅连接阶段设超时；连上后转阻塞，避免 recv 超时杀死读循环
         s.connect((self.address, self.channel))
+        s.settimeout(None)
         self._sock = s
+        self._connected = True
 
     async def _read_loop(self) -> None:
         assert self._sock is not None
         while True:
-            data = await asyncio.get_running_loop().run_in_executor(None, self._sock.recv, 65536)
+            try:
+                data = await asyncio.get_running_loop().run_in_executor(None, self._sock.recv, 65536)
+            except (OSError, TimeoutError) as exc:
+                # recv 期间发生 IO 错误（socket 已关闭 / 连接断开）
+                logger.debug("RFCOMM 读循环 IO 错误: %s", exc)
+                break
             if not data:
+                logger.info("RFCOMM 连接被对端关闭（EOF）")
                 break
             self._deliver(data)
         self._connected = False

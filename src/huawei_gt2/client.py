@@ -88,11 +88,16 @@ class ClientConfig:
     # 单帧上限（分片阈值）；握手后会与设备返回的 max_frame_size 取小
     max_frame_size: int = DEFAULT_MAX_FRAME_SIZE
     # 请求超时（秒）
-    request_timeout: float = 10.0
+    request_timeout: float = 30.0
     # 加密算法：GT2 依设备而定，默认 CBC+PKCS7 [真机验证]
     use_gcm: bool = False
     # 1/15 返回已绑定状态时是否仍然发送 1/14
     force_bond: bool = False
+    # BR/EDR 设备（如 GT 2）的 LPv2 不做 1/15/1/14 绑定（绑定在蓝牙链路层已由 OS 完成），
+    # 认证后直接进入 READY；BLE/AW 设备需要保持 False。
+    skip_bond: bool = False
+    # BR/EDR 模式下随机连接密钥从不下发给表，应用层命令以明文发送（链路层已由蓝牙配对加密）。
+    skip_encryption: bool = False
 
 
 @dataclass
@@ -218,6 +223,9 @@ class Gt2Client:
             raise ClientError("未连接")
         if encrypted is None:
             encrypted = getattr(packet, "_encrypted_default", False)
+        if self.config.skip_encryption:
+            # BR/EDR 模式：链路层已加密，LPv2 应用层命令一律明文发送。
+            encrypted = False
 
         timeout = timeout if timeout is not None else self.config.request_timeout
         key = (packet.service_id, packet.command_id)
@@ -299,6 +307,13 @@ class Gt2Client:
             raise AuthError("认证响应摘要不匹配（密钥/账号 ID 错误或设备不支持该认证版本）")
         logger.info("认证通过（auth v%d）", int(self.auth_version))
 
+        # BR/EDR 设备（GT 2 等）在 LPv2 层不做 1/15/1/14 绑定：绑定已由蓝牙链路层完成。
+        if self.config.skip_bond:
+            logger.info("BR/EDR 模式：跳过 1/15 绑定参数与 1/14 绑定，直接进入 READY")
+            self.state = ClientState.READY
+            logger.info("握手完成，进入 READY")
+            return
+
         # ---- 1/15 绑定参数 ----
         bond = await self.request(dc.BondParamsCmd.build_request(self.client_serial, self.config.client_mac))
         self.bond_params = dc.BondParamsCmd.parse_response(bond)
@@ -313,8 +328,6 @@ class Gt2Client:
             self.bond_params.max_frame_size,
             self.bond_params.encryption_counter,
         )
-
-        # ---- 1/14 绑定（可选；已绑定时跳过）----
         # 已绑定状态值依设备而定（此处按 1 = 已绑定处理）。[真机验证]
         if self.config.force_bond or self.bond_params.bond_status != 1:
             iv = generate_nonce()
